@@ -1,4 +1,3 @@
-```markdown
 # YTPGen - YouTube Poop / Glitch Generator (moviepy 1.0.1)
 
 Lightweight Visual Studio Code + Python project scaffold for Windows 8.1 using moviepy 1.0.1.
