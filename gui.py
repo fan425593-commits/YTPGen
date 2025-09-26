@@ -8,6 +8,12 @@ Usage:
 This GUI imports the functions from effects.py and creates a simple interface
 to select an effect and parameters, then runs the transformation and writes
 the output file in a background thread.
+
+Fixes included:
+- UI updates (status/messageboxes/widget state changes) are scheduled on the main thread
+  using self.after(...) to avoid thread-safety issues.
+- Removed use of self.attributes("-disabled", ...) which can be unsupported on some platforms.
+- Robust widget state toggling that ignores widgets that don't accept 'state'.
 """
 
 import threading
@@ -158,10 +164,10 @@ class YTPGenGUI(tk.Tk):
         ttk.Entry(effect_frame, textvariable=self.tech_count, width=8).place(x=xcol + 120, y=y)
 
         # Start / Cancel buttons and status
-        btn_start = ttk.Button(self, text="Start", command=self.start_render, width=12)
-        btn_start.place(x=480, y=350)
-        btn_cancel = ttk.Button(self, text="Close", command=self.on_close, width=12)
-        btn_cancel.place(x=580, y=350)
+        self.btn_start = ttk.Button(self, text="Start", command=self.start_render, width=12)
+        self.btn_start.place(x=480, y=350)
+        self.btn_cancel = ttk.Button(self, text="Close", command=self.on_close, width=12)
+        self.btn_cancel.place(x=580, y=350)
 
         self.status = tk.StringVar(value="Idle")
         ttk.Label(self, textvariable=self.status).place(x=12, y=350)
@@ -185,7 +191,7 @@ class YTPGenGUI(tk.Tk):
     def _update_param_visibility(self):
         # For simplicity this implementation doesn't hide widgets, but updates the status message
         eff = self.effect.get()
-        self.status.set(f"Selected effect: {eff}")
+        self._set_status(f"Selected effect: {eff}")
 
     def browse_input(self):
         p = filedialog.askopenfilename(title="Select input video",
@@ -223,9 +229,9 @@ class YTPGenGUI(tk.Tk):
             messagebox.showinfo("Rendering", "A render is already in progress.")
             return
 
-        # Disable UI while rendering
+        # Disable UI while rendering (schedule on main thread)
         self._set_widgets_state("disabled")
-        self.status.set("Starting render...")
+        self._set_status("Starting render...")
 
         # Start background thread to avoid blocking UI
         self.render_thread = threading.Thread(target=self._render_worker, args=(input_path, out_path), daemon=True)
@@ -234,20 +240,37 @@ class YTPGenGUI(tk.Tk):
         self.after(500, self._poll_thread)
 
     def _set_widgets_state(self, state):
-        for child in self.winfo_children():
+        """
+        Attempt to set 'state' on all descendant widgets that accept it.
+        Do not use platform-specific window attributes. Use try/except to ignore widgets
+        that don't accept 'state'.
+        """
+        def recurse(widget):
+            # try to set state on this widget
             try:
-                child.configure(state=state)
+                widget.configure(state=state)
             except Exception:
                 pass
-        # Keep the window responsive: re-enable top-level close if disabled
+            for child in widget.winfo_children():
+                recurse(child)
+
+        # Always ensure Start/Close buttons are also toggled
         try:
-            if state == "disabled":
-                self.attributes("-disabled", True)
-            else:
-                self.attributes("-disabled", False)
+            recurse(self)
         except Exception:
-            # Older platforms may not support -disabled attribute; ignore
             pass
+        # Make sure the Start/Close buttons exist and are updated
+        try:
+            self.btn_start.configure(state=state)
+            self.btn_cancel.configure(state=state)
+        except Exception:
+            pass
+
+        # Update status so user sees that UI is disabled/enabled
+        if state == "disabled":
+            self._set_status("UI disabled - rendering in background")
+        else:
+            self._set_status("UI enabled")
 
     def _poll_thread(self):
         if self.render_thread and self.render_thread.is_alive():
@@ -255,8 +278,9 @@ class YTPGenGUI(tk.Tk):
             self.after(500, self._poll_thread)
         else:
             # finished
+            # Re-enable UI on main thread to avoid race
             self._set_widgets_state("normal")
-            self.status.set("Idle")
+            self._set_status("Idle")
 
     def _render_worker(self, input_path, out_path):
         try:
@@ -284,7 +308,9 @@ class YTPGenGUI(tk.Tk):
             elif eff == "bleep":
                 beeps_raw = self.bleeps.get().strip()
                 if not beeps_raw:
-                    self._alert_and_finish("Bleep error", "Please set the bleep times, e.g. 3.0:0.6,7.5:0.3")
+                    # schedule UI warning on main thread and re-enable UI
+                    self.after(0, lambda: messagebox.showwarning("Bleep error", "Please set the bleep times, e.g. 3.0:0.6,7.5:0.3"))
+                    self.after(0, lambda: self._set_widgets_state("normal"))
                     return
                 beeps = []
                 for p in beeps_raw.split(","):
@@ -300,33 +326,47 @@ class YTPGenGUI(tk.Tk):
             elif eff == "tech_text":
                 out_clip = effects.random_tech_text(clip, count=self.tech_count.get())
             else:
-                self._alert_and_finish("Unknown effect", f"Effect `{eff}` is not implemented in the GUI.")
+                self.after(0, lambda: messagebox.showwarning("Unknown effect", f"Effect `{eff}` is not implemented in the GUI."))
+                self.after(0, lambda: self._set_widgets_state("normal"))
                 return
 
             # Write result - moviepy will use ffmpeg; this may take time.
             self._set_status("Rendering... (this may take a while)")
             # Use recommended codecs for compatibility on Windows: libx264 + aac (if ffmpeg supports it)
             out_clip.write_videofile(out_path, threads=4, codec="libx264", audio_codec="aac")
+
+            # schedule success notification on main thread
+            self.after(0, lambda: messagebox.showinfo("Done", f"Render complete: {out_path}"))
+
             self._set_status("Render finished successfully.")
-            messagebox.showinfo("Done", f"Render complete: {out_path}")
-            clip.close()
-            out_clip.close()
+            try:
+                clip.close()
+            except Exception:
+                pass
+            try:
+                out_clip.close()
+            except Exception:
+                pass
         except Exception as exc:
             tb = traceback.format_exc()
             print(tb, file=sys.stderr)
             self._set_status("Error during render")
-            messagebox.showerror("Render error", f"An error occurred during rendering:\n{exc}\n\nSee console for traceback.")
+            # schedule the error message on main thread
+            self.after(0, lambda: messagebox.showerror("Render error", f"An error occurred during rendering:\n{exc}\n\nSee console for traceback."))
         finally:
             # Ensure UI gets re-enabled in main thread
             self.after(100, lambda: self._set_widgets_state("normal"))
 
-    def _alert_and_finish(self, title, msg):
-        messagebox.showwarning(title, msg)
-        self.after(100, lambda: self._set_widgets_state("normal"))
-        self._set_status("Idle")
-
     def _set_status(self, txt):
-        self.status.set(txt)
+        # Schedule status set on the main thread to ensure UI updates happen there.
+        try:
+            self.after(0, lambda: self.status.set(txt))
+        except Exception:
+            # If scheduling fails for some reason, fall back to direct set (best-effort).
+            try:
+                self.status.set(txt)
+            except Exception:
+                pass
         print(txt)
 
     def on_close(self):
